@@ -1,0 +1,865 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<title>Particle Heart</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #000;
+    color-scheme: dark;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  body {
+    position: fixed;
+    inset: 0;
+    touch-action: none;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: #000;
+  }
+  #err {
+    position: fixed;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    color: #c9b7c4;
+    font: 15px/1.45 ui-sans-serif, system-ui, sans-serif;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="err"></div>
+<script>
+'use strict';
+
+const qs = new URLSearchParams(location.search);
+const FREEZE = qs.has('t') ? Number(qs.get('t')) : null;
+
+const CONFIG = {
+  widthMul: 1.0,
+  depthMul: 1.08,
+  surfaceBias: 0.2,
+  heartCenterY: 0.5,
+  gapRatio: 0.46,
+  poolWidthRatio: 1.32,
+  poolDepthRatio: 0.8,
+  spreadRatio: 1.02,
+  pointMul: 1.08,
+  heartGain: 1.0,
+  poolGain: 1.0,
+  streamGain: 0.98,
+  yawAmp: 0.2,
+  pitchBase: 0.05,
+  pitchAmp: 0.03,
+  alphaMul: 1.0
+};
+
+const VERT_POINTS = `
+precision highp float;
+attribute vec4 aPos;
+attribute vec4 aColor;
+attribute vec4 aMisc;
+uniform mat4 uModel;
+uniform mat4 uView;
+uniform mat4 uProj;
+uniform float uTime;
+uniform float uPointScale;
+uniform float uMaxPoint;
+uniform float uGain;
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  float phase = aMisc.y;
+  float speed = aMisc.z;
+  float drift = aPos.w;
+  float s1 = sin(uTime * speed + phase);
+  float s2 = cos(uTime * (speed * 0.71) + phase * 1.63);
+  vec3 pos = aPos.xyz;
+  pos.x += s1 * drift;
+  pos.y += s2 * drift * 0.85;
+  pos.z += cos(uTime * speed * 0.53 + phase) * drift * 0.55;
+  vec4 world = uModel * vec4(pos, 1.0);
+  vec4 view = uView * world;
+  gl_Position = uProj * view;
+  float tw = 0.74 + 0.26 * s1;
+  float flash = smoothstep(0.94, 1.0, sin(uTime * (0.65 + speed * 0.12) + phase * 2.17));
+  vAlpha = aColor.w * (tw + flash * 0.7) * uGain;
+  vColor = aColor.xyz + vec3(flash * 0.28);
+  float depth = max(-view.z, 0.4);
+  gl_PointSize = clamp(aMisc.x * uPointScale / depth, 1.0, uMaxPoint);
+}
+`;
+
+const VERT_STREAM = `
+precision highp float;
+attribute vec4 aColor;
+attribute vec4 aMisc;
+attribute vec4 aPath;
+uniform mat4 uView;
+uniform mat4 uProj;
+uniform float uTime;
+uniform float uPointScale;
+uniform float uMaxPoint;
+uniform float uGain;
+uniform vec3 uTip;
+uniform float uPoolY;
+uniform float uSpread;
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  float phase = aMisc.y;
+  float speed = aMisc.z;
+  float seed = aMisc.w;
+  float t = fract(uTime * speed + seed);
+  float ease = pow(t, 1.22);
+  ease = mix(ease, 1.0, smoothstep(0.7, 1.0, t) * 0.42);
+  float ang = aPath.x + aPath.z * t;
+  float radial = aPath.y;
+  float spread = pow(t, 0.88) * (0.22 + radial * 1.05) * uSpread;
+  float splash = smoothstep(0.5, 1.0, t);
+  spread += splash * splash * (0.35 + radial) * uSpread;
+  float wob = sin(t * 11.0 + seed * 46.0) * (0.035 + 0.04 * radial) * t;
+  float lift = pow(seed, 1.35) * 0.2;
+  float y = mix(uTip.y + lift, uPoolY, ease);
+  y += sin(splash * 3.14159) * aPath.w;
+  float jx = (fract(seed * 17.13) - 0.5) * 0.1;
+  float jz = (fract(seed * 29.71) - 0.5) * 0.07;
+  vec3 pos = vec3(
+    uTip.x + cos(ang) * spread + wob + jx * (1.0 - t),
+    y,
+    uTip.z + sin(ang) * spread * 0.5 + jz * (1.0 - t)
+  );
+  vec4 view = uView * vec4(pos, 1.0);
+  gl_Position = uProj * view;
+  float fade = smoothstep(0.0, 0.06, t) * (1.0 - smoothstep(0.62, 0.94, t));
+  float tw = 0.78 + 0.22 * sin(uTime * 3.4 + phase);
+  vAlpha = aColor.w * fade * tw * uGain;
+  vec3 cool = vec3(0.68, 0.58, 1.0);
+  vColor = mix(aColor.xyz, cool, smoothstep(0.62, 0.98, t) * 0.22);
+  float depth = max(-view.z, 0.4);
+  float size = aMisc.x * (1.0 + splash * 0.2);
+  gl_PointSize = clamp(size * uPointScale / depth, 1.0, uMaxPoint);
+}
+`;
+
+const FRAG = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  vec2 q = gl_PointCoord * 2.0 - 1.0;
+  float r2 = dot(q, q);
+  float soft = exp(-r2 * 2.25);
+  float core = exp(-r2 * 9.5);
+  vec3 col = vColor * (0.78 + core * 0.85);
+  gl_FragColor = vec4(col * soft * vAlpha, 1.0);
+}
+`;
+
+function fail(msg) {
+  const el = document.getElementById('err');
+  el.style.display = 'flex';
+  el.textContent = msg;
+}
+
+function mul(out, a, b) {
+  const a00=a[0], a01=a[1], a02=a[2], a03=a[3];
+  const a10=a[4], a11=a[5], a12=a[6], a13=a[7];
+  const a20=a[8], a21=a[9], a22=a[10], a23=a[11];
+  const a30=a[12], a31=a[13], a32=a[14], a33=a[15];
+  const b0=b[0], b1=b[1], b2=b[2], b3=b[3];
+  out[0]=a00*b0+a10*b1+a20*b2+a30*b3;
+  out[1]=a01*b0+a11*b1+a21*b2+a31*b3;
+  out[2]=a02*b0+a12*b1+a22*b2+a32*b3;
+  out[3]=a03*b0+a13*b1+a23*b2+a33*b3;
+  const c0=b[4], c1=b[5], c2=b[6], c3=b[7];
+  out[4]=a00*c0+a10*c1+a20*c2+a30*c3;
+  out[5]=a01*c0+a11*c1+a21*c2+a31*c3;
+  out[6]=a02*c0+a12*c1+a22*c2+a32*c3;
+  out[7]=a03*c0+a13*c1+a23*c2+a33*c3;
+  const d0=b[8], d1=b[9], d2=b[10], d3=b[11];
+  out[8]=a00*d0+a10*d1+a20*d2+a30*d3;
+  out[9]=a01*d0+a11*d1+a21*d2+a31*d3;
+  out[10]=a02*d0+a12*d1+a22*d2+a32*d3;
+  out[11]=a03*d0+a13*d1+a23*d2+a33*d3;
+  const e0=b[12], e1=b[13], e2=b[14], e3=b[15];
+  out[12]=a00*e0+a10*e1+a20*e2+a30*e3;
+  out[13]=a01*e0+a11*e1+a21*e2+a31*e3;
+  out[14]=a02*e0+a12*e1+a22*e2+a32*e3;
+  out[15]=a03*e0+a13*e1+a23*e2+a33*e3;
+  return out;
+}
+
+function identity(out) {
+  out[0]=1; out[1]=0; out[2]=0; out[3]=0;
+  out[4]=0; out[5]=1; out[6]=0; out[7]=0;
+  out[8]=0; out[9]=0; out[10]=1; out[11]=0;
+  out[12]=0; out[13]=0; out[14]=0; out[15]=1;
+  return out;
+}
+
+function perspective(out, fov, aspect, near, far) {
+  const f = 1 / Math.tan(fov / 2);
+  out.fill(0);
+  out[0] = f / aspect;
+  out[5] = f;
+  out[10] = (far + near) / (near - far);
+  out[11] = -1;
+  out[14] = (2 * far * near) / (near - far);
+  return out;
+}
+
+function lookAt(out, eye, target, up) {
+  let zx = eye[0] - target[0];
+  let zy = eye[1] - target[1];
+  let zz = eye[2] - target[2];
+  let len = Math.hypot(zx, zy, zz) || 1;
+  zx /= len; zy /= len; zz /= len;
+  let xx = up[1] * zz - up[2] * zy;
+  let xy = up[2] * zx - up[0] * zz;
+  let xz = up[0] * zy - up[1] * zx;
+  len = Math.hypot(xx, xy, xz) || 1;
+  xx /= len; xy /= len; xz /= len;
+  const yx = zy * xz - zz * xy;
+  const yy = zz * xx - zx * xz;
+  const yz = zx * xy - zy * xx;
+  out[0]=xx; out[1]=yx; out[2]=zx; out[3]=0;
+  out[4]=xy; out[5]=yy; out[6]=zy; out[7]=0;
+  out[8]=xz; out[9]=yz; out[10]=zz; out[11]=0;
+  out[12]=-(xx*eye[0] + xy*eye[1] + xz*eye[2]);
+  out[13]=-(yx*eye[0] + yy*eye[1] + yz*eye[2]);
+  out[14]=-(zx*eye[0] + zy*eye[1] + zz*eye[2]);
+  out[15]=1;
+  return out;
+}
+
+function rotX(out, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  identity(out);
+  out[5]=c; out[6]=s; out[9]=-s; out[10]=c;
+  return out;
+}
+function rotY(out, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  identity(out);
+  out[0]=c; out[2]=-s; out[8]=s; out[10]=c;
+  return out;
+}
+function rotZ(out, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  identity(out);
+  out[0]=c; out[1]=s; out[4]=-s; out[5]=c;
+  return out;
+}
+function fromScale(out, s) {
+  identity(out);
+  out[0]=s; out[5]=s; out[10]=s;
+  return out;
+}
+function fromTranslate(out, x, y, z) {
+  identity(out);
+  out[12]=x; out[13]=y; out[14]=z;
+  return out;
+}
+function transformPoint(m, x, y, z, out) {
+  out[0] = m[0]*x + m[4]*y + m[8]*z + m[12];
+  out[1] = m[1]*x + m[5]*y + m[9]*z + m[13];
+  out[2] = m[2]*x + m[6]*y + m[10]*z + m[14];
+  return out;
+}
+
+const HEART_RES = 400;
+const HEART_Z = 12.4;
+
+function makeHeartField() {
+  const N = 520;
+  const poly = new Array(N);
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+  for (let i = 0; i < N; i++) {
+    const t = (i / N) * Math.PI * 2;
+    const s = Math.sin(t);
+    const x = 16 * s * s * s;
+    const y = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+    poly[i] = [x, y];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  const padX = (maxX - minX) * 0.03;
+  const padY = (maxY - minY) * 0.03;
+  minX -= padX; maxX += padX; minY -= padY; maxY += padY;
+  const c = document.createElement('canvas');
+  c.width = c.height = HEART_RES;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.clearRect(0, 0, HEART_RES, HEART_RES);
+  g.fillStyle = '#fff';
+  g.beginPath();
+  for (let i = 0; i < N; i++) {
+    const px = (poly[i][0] - minX) / (maxX - minX) * (HEART_RES - 1);
+    const py = (maxY - poly[i][1]) / (maxY - minY) * (HEART_RES - 1);
+    if (i === 0) g.moveTo(px, py);
+    else g.lineTo(px, py);
+  }
+  g.closePath();
+  g.fill();
+  const pixels = g.getImageData(0, 0, HEART_RES, HEART_RES).data;
+  const mask = new Uint8Array(HEART_RES * HEART_RES);
+  let sx = 0, sy = 0, sn = 0;
+  for (let iy = 0; iy < HEART_RES; iy++) {
+    for (let ix = 0; ix < HEART_RES; ix++) {
+      if (pixels[(iy * HEART_RES + ix) * 4] > 140) {
+        mask[iy * HEART_RES + ix] = 1;
+        const x = minX + (ix + 0.5) / HEART_RES * (maxX - minX);
+        const y = maxY - (iy + 0.5) / HEART_RES * (maxY - minY);
+        sx += x; sy += y; sn++;
+      }
+    }
+  }
+  return { mask, minX, maxX, minY, maxY, ox: sx / sn, oy: sy / sn };
+}
+
+function inside2D(field, x, y) {
+  const u = (x - field.minX) / (field.maxX - field.minX);
+  const v = (field.maxY - y) / (field.maxY - field.minY);
+  if (u <= 0 || v <= 0 || u >= 1 || v >= 1) return false;
+  const ix = (u * (HEART_RES - 1)) | 0;
+  const iy = (v * (HEART_RES - 1)) | 0;
+  return field.mask[iy * HEART_RES + ix] === 1;
+}
+
+function insideVolume(field, x, y, z) {
+  const az = Math.abs(z);
+  if (az >= HEART_Z) return false;
+  const s = Math.sqrt(1 - (az / HEART_Z) * (az / HEART_Z));
+  if (s < 0.035) return false;
+  return inside2D(field, x / s, y / s);
+}
+
+function sampleVolume(field) {
+  for (let i = 0; i < 700; i++) {
+    const x = field.minX + Math.random() * (field.maxX - field.minX);
+    const y = field.minY + Math.random() * (field.maxY - field.minY);
+    const z = (Math.random() * 2 - 1) * HEART_Z;
+    if (insideVolume(field, x, y, z)) return [x, y, z];
+  }
+  return [0, field.oy, 0];
+}
+
+function sampleShaped(field, surface) {
+  const p = sampleVolume(field);
+  if (!surface) return p;
+  let dx = p[0] - field.ox;
+  let dy = p[1] - field.oy;
+  let dz = p[2];
+  const len = Math.hypot(dx, dy, dz);
+  if (len < 0.8) return p;
+  dx /= len; dy /= len; dz /= len;
+  let hi = 2;
+  let guard = 0;
+  while (guard++ < 16 && insideVolume(field, field.ox + dx * hi, field.oy + dy * hi, dz * hi)) hi *= 1.35;
+  if (insideVolume(field, field.ox + dx * hi, field.oy + dy * hi, dz * hi)) return p;
+  let lo = 0;
+  for (let i = 0; i < 16; i++) {
+    const mid = (lo + hi) * 0.5;
+    if (insideVolume(field, field.ox + dx * mid, field.oy + dy * mid, dz * mid)) lo = mid;
+    else hi = mid;
+  }
+  const edge = Math.random() < 0.22;
+  const k = edge ? (0.96 + Math.random() * 0.04) : (0.8 + Math.random() * 0.17);
+  return [field.ox + dx * lo * k, field.oy + dy * lo * k, dz * lo * k];
+}
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+function mix3(a, b, t) {
+  return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+}
+
+function heartParticleStyle(alphaMul) {
+  const roll = Math.random();
+  if (roll < 0.09) {
+    const w = 0.92 + Math.random() * 0.08;
+    return {
+      color: [w, w, w],
+      alpha: (0.42 + Math.random() * 0.38) * alphaMul,
+      size: 0.55 + Math.random() * 0.55,
+      speed: 2.2 + Math.random() * 2.8,
+      drift: 0.004 + Math.random() * 0.01
+    };
+  }
+  if (roll < 0.22) {
+    return {
+      color: [1, 0.62 + Math.random() * 0.18, 0.78 + Math.random() * 0.1],
+      alpha: (0.05 + Math.random() * 0.045) * alphaMul,
+      size: 2.8 + Math.random() * 2.6,
+      speed: 0.45 + Math.random() * 0.7,
+      drift: 0.008 + Math.random() * 0.012
+    };
+  }
+  const m = Math.random();
+  let color;
+  if (m < 0.5) color = [1, 0.42 + Math.random() * 0.16, 0.6 + Math.random() * 0.12];
+  else if (m < 0.82) color = [1, 0.58 + Math.random() * 0.16, 0.74 + Math.random() * 0.12];
+  else color = [1, 0.76 + Math.random() * 0.14, 0.86 + Math.random() * 0.1];
+  return {
+    color,
+    alpha: (0.1 + Math.random() * 0.12) * alphaMul,
+    size: 0.85 + Math.random() * 1.25,
+    speed: 0.7 + Math.random() * 1.8,
+    drift: 0.003 + Math.random() * 0.011
+  };
+}
+
+function buildHeart(count, alphaMul) {
+  const field = makeHeartField();
+  const raw = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const p = sampleShaped(field, Math.random() < CONFIG.surfaceBias);
+    raw[i] = [p[0] * CONFIG.widthMul, p[1], p[2] * CONFIG.depthMul];
+  }
+  const tipExtra = Math.floor(count * 0.06);
+  for (let i = 0; i < tipExtra; i++) {
+    let p = sampleVolume(field);
+    for (let k = 0; k < 18; k++) {
+      const q = sampleVolume(field);
+      if (q[1] < p[1]) p = q;
+    }
+    raw.push([p[0] * CONFIG.widthMul, p[1], p[2] * CONFIG.depthMul]);
+  }
+  let minY = Infinity, maxY = -Infinity;
+  for (const p of raw) {
+    if (p[1] < minY) minY = p[1];
+    if (p[1] > maxY) maxY = p[1];
+  }
+  const s = 2 / (maxY - minY || 1);
+  let cx = 0, cy = 0, cz = 0;
+  for (const p of raw) {
+    p[0] *= s; p[1] *= s; p[2] *= s;
+    cx += p[0]; cy += p[1]; cz += p[2];
+  }
+  cx /= raw.length; cy /= raw.length; cz /= raw.length;
+  const n = raw.length;
+  const pos = new Float32Array(n * 4);
+  const color = new Float32Array(n * 4);
+  const misc = new Float32Array(n * 4);
+  let top = -Infinity, tip = Infinity, halfW = 0, halfD = 0;
+  for (let i = 0; i < n; i++) {
+    const x = raw[i][0] - cx;
+    const y = raw[i][1] - cy;
+    const z = raw[i][2] - cz;
+    const st = heartParticleStyle(alphaMul);
+    const o = i * 4;
+    pos[o] = x; pos[o+1] = y; pos[o+2] = z; pos[o+3] = st.drift;
+    color[o] = st.color[0]; color[o+1] = st.color[1]; color[o+2] = st.color[2]; color[o+3] = st.alpha;
+    misc[o] = st.size; misc[o+1] = Math.random() * 6.28318; misc[o+2] = st.speed; misc[o+3] = 0;
+    if (y > top) top = y;
+    if (y < tip) tip = y;
+    halfW = Math.max(halfW, Math.abs(x));
+    halfD = Math.max(halfD, Math.abs(z));
+  }
+  return { count: n, pos, color, misc, top, tip, halfW, halfD };
+}
+
+function pickPoolColor(rn) {
+  const white = [1, 0.97, 1];
+  const pink = [1, 0.58 + Math.random() * 0.18, 0.76];
+  const hot = [1, 0.38 + Math.random() * 0.12, 0.64];
+  const magenta = [0.92, 0.34, 0.95];
+  const purple = [0.62, 0.32, 1];
+  const violet = [0.5, 0.42, 1];
+  const blue = [0.36, 0.52, 1];
+  const ice = [0.72, 0.82, 1];
+  const roll = Math.random();
+  if (roll < 0.14) return white;
+  if (rn < 0.32) {
+    if (roll < 0.55) return pink;
+    if (roll < 0.75) return hot;
+    if (roll < 0.9) return magenta;
+    return white;
+  }
+  if (rn < 0.62) {
+    const t = (rn - 0.32) / 0.3;
+    if (roll < 0.4) return mix3(pink, magenta, t);
+    if (roll < 0.62) return mix3(magenta, purple, t);
+    if (roll < 0.8) return hot;
+    return white;
+  }
+  const t = Math.min(1, (rn - 0.62) / 0.45);
+  if (roll < 0.42) return mix3(purple, blue, t);
+  if (roll < 0.68) return mix3(violet, ice, t * 0.7);
+  if (roll < 0.84) return purple;
+  if (roll < 0.93) return magenta;
+  return white;
+}
+
+function buildPool(count, poolY, rx, rz, alphaMul) {
+  const pos = new Float32Array(count * 4);
+  const color = new Float32Array(count * 4);
+  const misc = new Float32Array(count * 4);
+  for (let i = 0; i < count; i++) {
+    const impact = i < count * 0.08;
+    let r;
+    if (impact) r = Math.pow(Math.random(), 1.8) * 0.48;
+    else if (Math.random() < 0.16) r = Math.pow(Math.random(), 1.7) * 0.46;
+    else if (Math.random() < 0.82) r = Math.sqrt(Math.random()) * 0.96;
+    else r = 0.9 + Math.random() * 0.28;
+    const ang = Math.random() * Math.PI * 2;
+    const j = 1 + (Math.random() - 0.5) * 0.1;
+    const x = Math.cos(ang) * r * rx * j;
+    const z = Math.sin(ang) * r * rz * j;
+    const rn = Math.min(1.15, r);
+    const liftPow = impact ? 1.6 : 2.4;
+    const lift = Math.pow(Math.random(), liftPow) * (impact ? 0.28 : 0.16 + (1 - Math.min(rn, 1)) * 0.12);
+    const y = poolY + lift;
+    const col = impact
+      ? (Math.random() < 0.22 ? [1, 0.94, 1] : [1, 0.5 + Math.random() * 0.28, 0.72])
+      : pickPoolColor(Math.min(1, rn));
+    let alpha = (0.2 + Math.random() * 0.3) * (1 - Math.min(rn, 1) * 0.4);
+    if (impact) alpha *= 0.8;
+    if (rn > 0.92) alpha *= 0.55;
+    alpha *= alphaMul;
+    let size = 0.62 + Math.random() * 1.05;
+    if (!impact && rn > 0.4 && Math.random() < 0.05) {
+      size = 1.8 + Math.random() * 1.4;
+      alpha *= 0.4;
+    }
+    const drift = impact ? 0.02 + Math.random() * 0.05 : 0.012 + Math.random() * (rn > 0.8 ? 0.03 : 0.045);
+    const speed = 0.35 + Math.random() * 1.5;
+    const o = i * 4;
+    pos[o] = x; pos[o+1] = y; pos[o+2] = z; pos[o+3] = drift;
+    color[o] = col[0]; color[o+1] = col[1]; color[o+2] = col[2]; color[o+3] = alpha;
+    misc[o] = size;
+    misc[o+1] = Math.random() * 6.28318;
+    misc[o+2] = speed;
+    misc[o+3] = 0;
+  }
+  return { count, pos, color, misc };
+}
+
+function buildStream(count) {
+  const color = new Float32Array(count * 4);
+  const misc = new Float32Array(count * 4);
+  const path = new Float32Array(count * 4);
+  for (let i = 0; i < count; i++) {
+    const mist = Math.random() < 0.14;
+    const spark = !mist && Math.random() < 0.38;
+    let col, alpha, size;
+    if (mist) {
+      col = [1, 0.66 + Math.random() * 0.2, 0.82];
+      alpha = 0.08 + Math.random() * 0.07;
+      size = 1.7 + Math.random() * 1.35;
+    } else if (spark) {
+      col = [1, 1, 1];
+      alpha = 0.32 + Math.random() * 0.28;
+      size = 0.65 + Math.random() * 0.7;
+    } else {
+      col = [1, 0.6 + Math.random() * 0.28, 0.78 + Math.random() * 0.14];
+      alpha = 0.24 + Math.random() * 0.26;
+      size = 0.85 + Math.random() * 1.25;
+    }
+    const k = Math.random();
+    let radial;
+    if (k < 0.62) radial = Math.random() * 0.32;
+    else if (k < 0.9) radial = 0.32 + Math.random() * 0.42;
+    else radial = 0.74 + Math.random() * 0.55;
+    const o = i * 4;
+    color[o] = col[0]; color[o+1] = col[1]; color[o+2] = col[2]; color[o+3] = alpha;
+    misc[o] = size;
+    misc[o+1] = Math.random() * 6.28318;
+    misc[o+2] = 0.24 + Math.random() * 0.28;
+    misc[o+3] = Math.random();
+    path[o] = Math.random() * 6.28318;
+    path[o+1] = radial;
+    path[o+2] = (Math.random() - 0.5) * 1.15;
+    path[o+3] = Math.random() < 0.72 ? Math.random() * 0.025 : 0.03 + Math.random() * 0.09;
+  }
+  return { count, color, misc, path };
+}
+
+function qualityTier() {
+  const q = qs.get('q');
+  if (q === 'low' || q === 'high') return q;
+  const small = Math.min(window.innerWidth, window.innerHeight) < 840;
+  const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+  const mem = navigator.deviceMemory || 8;
+  if ((small && coarse) || mem <= 3) return 'low';
+  return 'high';
+}
+
+function compile(gl, type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(s) || 'shader error';
+    gl.deleteShader(s);
+    throw new Error(log);
+  }
+  return s;
+}
+
+function program(gl, vsSrc, fsSrc, bindings) {
+  const p = gl.createProgram();
+  const vs = compile(gl, gl.VERTEX_SHADER, vsSrc);
+  const fs = compile(gl, gl.FRAGMENT_SHADER, fsSrc);
+  gl.attachShader(p, vs);
+  gl.attachShader(p, fs);
+  for (const [index, name] of bindings) gl.bindAttribLocation(p, index, name);
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(p) || 'link error');
+  }
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  return p;
+}
+
+function buffer(gl, data) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  return b;
+}
+
+function uniforms(gl, prog, names) {
+  const out = {};
+  for (const n of names) out[n] = gl.getUniformLocation(prog, n);
+  return out;
+}
+
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl', {
+  alpha: false,
+  antialias: false,
+  depth: false,
+  stencil: false,
+  powerPreference: 'high-performance',
+  preserveDrawingBuffer: qs.has('preserve'),
+  premultipliedAlpha: false,
+  failIfMajorPerformanceCaveat: false
+});
+
+if (!gl) {
+  fail('This effect needs WebGL.');
+} else {
+  const tier = qualityTier();
+  const alphaMul = (tier === 'low' ? 1.22 : 1) * CONFIG.alphaMul;
+  const counts = tier === 'low'
+    ? { heart: 11000, stream: 1600, pool: 5600 }
+    : { heart: 28000, stream: 3000, pool: 12000 };
+
+  const heart = buildHeart(counts.heart, alphaMul);
+  const gap = (heart.top - heart.tip) * CONFIG.gapRatio;
+  const poolY = CONFIG.heartCenterY + heart.tip - gap;
+  const poolRx = heart.halfW * CONFIG.poolWidthRatio;
+  const poolRz = poolRx * CONFIG.poolDepthRatio;
+  const spread = heart.halfW * CONFIG.spreadRatio;
+  const pool = buildPool(counts.pool, poolY, poolRx, poolRz, alphaMul);
+  const stream = buildStream(counts.stream);
+
+  const sceneTop = CONFIG.heartCenterY + heart.top + 0.08;
+  const sceneBottom = poolY - 0.7;
+  const sceneHalfW = Math.max(poolRx * 0.96, heart.halfW * 1.3);
+
+  let heartProg, streamProg, hu, su;
+  try {
+    heartProg = program(gl, VERT_POINTS, FRAG, [[0, 'aPos'], [1, 'aColor'], [2, 'aMisc']]);
+    streamProg = program(gl, VERT_STREAM, FRAG, [[1, 'aColor'], [2, 'aMisc'], [3, 'aPath']]);
+    hu = uniforms(gl, heartProg, ['uModel', 'uView', 'uProj', 'uTime', 'uPointScale', 'uMaxPoint', 'uGain']);
+    su = uniforms(gl, streamProg, ['uView', 'uProj', 'uTime', 'uPointScale', 'uMaxPoint', 'uGain', 'uTip', 'uPoolY', 'uSpread']);
+  } catch (err) {
+    fail(String(err.message || err));
+    throw err;
+  }
+
+  const heartPos = buffer(gl, heart.pos);
+  const heartColor = buffer(gl, heart.color);
+  const heartMisc = buffer(gl, heart.misc);
+  const poolPos = buffer(gl, pool.pos);
+  const poolColor = buffer(gl, pool.color);
+  const poolMisc = buffer(gl, pool.misc);
+  const streamColor = buffer(gl, stream.color);
+  const streamMisc = buffer(gl, stream.misc);
+  const streamPath = buffer(gl, stream.path);
+
+  const maxPoint = Math.min(64, gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1] || 64);
+
+  const mProj = new Float32Array(16);
+  const mView = new Float32Array(16);
+  const mModel = new Float32Array(16);
+  const mIdent = identity(new Float32Array(16));
+  const mS = new Float32Array(16);
+  const mRx = new Float32Array(16);
+  const mRy = new Float32Array(16);
+  const mRz = new Float32Array(16);
+  const mT = new Float32Array(16);
+  const mA = new Float32Array(16);
+  const mB = new Float32Array(16);
+  const tip = new Float32Array(3);
+  const eye = [0, 0, 5];
+  const target = [0, 0, 0];
+  let pointScale = 20;
+
+  function pixelRatio() {
+    const dpr = window.devicePixelRatio || 1;
+    const small = Math.min(window.innerWidth, window.innerHeight) < 760;
+    return Math.min(dpr, small ? 1.35 : 1.6);
+  }
+
+  function frameCamera(aspect) {
+    const fov = 28 * Math.PI / 180;
+    const tan = Math.tan(fov * 0.5);
+    const midY = (sceneTop + sceneBottom) * 0.5;
+    const halfH = (sceneTop - sceneBottom) * 0.5;
+    const distH = halfH / tan;
+    const distW = sceneHalfW / (tan * Math.max(aspect, 0.34));
+    let dist;
+    if (aspect > 1.05) {
+      dist = distH * 1.04;
+    } else {
+      dist = Math.max(distW, distH * 0.88);
+    }
+    eye[0] = 0;
+    eye[1] = midY + dist * 0.2;
+    eye[2] = dist;
+    target[0] = 0;
+    target[1] = midY + 0.04;
+    target[2] = 0;
+    return fov;
+  }
+
+  function resize() {
+    const dpr = pixelRatio();
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    canvas.width = Math.max(1, Math.round(w * dpr));
+    canvas.height = Math.max(1, Math.round(h * dpr));
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    const aspect = canvas.width / canvas.height;
+    const fov = frameCamera(aspect);
+    perspective(mProj, fov, aspect, 0.08, 80, mProj);
+    lookAt(mView, eye, target, [0, 1, 0]);
+    pointScale = canvas.height * 0.0215 * CONFIG.pointMul * (tier === 'low' ? 1.12 : 1);
+  }
+
+  function modelAt(time) {
+    const breathe = 1 + Math.sin(time * 1.05) * 0.012;
+    const yaw = Math.sin(time * 0.23) * CONFIG.yawAmp;
+    const pitch = CONFIG.pitchBase + Math.sin(time * 0.17) * CONFIG.pitchAmp;
+    const roll = Math.sin(time * 0.12) * 0.03;
+    fromScale(mS, breathe);
+    rotZ(mRz, roll);
+    rotX(mRx, pitch);
+    rotY(mRy, yaw);
+    fromTranslate(mT, 0, CONFIG.heartCenterY, 0);
+    mul(mA, mRz, mS);
+    mul(mB, mRx, mA);
+    mul(mA, mRy, mB);
+    mul(mModel, mT, mA);
+    transformPoint(mModel, 0, heart.tip, 0, tip);
+  }
+
+  function bind4(loc, buf) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 0, 0);
+  }
+
+  gl.disable(gl.DEPTH_TEST);
+  gl.disable(gl.CULL_FACE);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.clearColor(0, 0, 0, 1);
+
+  let timeSec = FREEZE != null && !Number.isNaN(FREEZE) ? FREEZE : 1.2;
+  let last = performance.now();
+  let hiddenAt = 0;
+
+  function render(dt) {
+    if (FREEZE == null) timeSec += dt;
+    modelAt(timeSec);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    gl.useProgram(heartProg);
+    gl.uniformMatrix4fv(hu.uView, false, mView);
+    gl.uniformMatrix4fv(hu.uProj, false, mProj);
+    gl.uniform1f(hu.uTime, timeSec);
+    gl.uniform1f(hu.uPointScale, pointScale);
+    gl.uniform1f(hu.uMaxPoint, maxPoint);
+    gl.uniformMatrix4fv(hu.uModel, false, mModel);
+    gl.uniform1f(hu.uGain, CONFIG.heartGain);
+    bind4(0, heartPos);
+    bind4(1, heartColor);
+    bind4(2, heartMisc);
+    gl.drawArrays(gl.POINTS, 0, heart.count);
+
+    gl.uniformMatrix4fv(hu.uModel, false, mIdent);
+    gl.uniform1f(hu.uGain, CONFIG.poolGain);
+    bind4(0, poolPos);
+    bind4(1, poolColor);
+    bind4(2, poolMisc);
+    gl.drawArrays(gl.POINTS, 0, pool.count);
+
+    gl.useProgram(streamProg);
+    gl.uniformMatrix4fv(su.uView, false, mView);
+    gl.uniformMatrix4fv(su.uProj, false, mProj);
+    gl.uniform1f(su.uTime, timeSec);
+    gl.uniform1f(su.uPointScale, pointScale);
+    gl.uniform1f(su.uMaxPoint, maxPoint);
+    gl.uniform1f(su.uGain, CONFIG.streamGain);
+    gl.uniform3f(su.uTip, tip[0], tip[1], tip[2]);
+    gl.uniform1f(su.uPoolY, poolY);
+    gl.uniform1f(su.uSpread, spread);
+    bind4(1, streamColor);
+    bind4(2, streamMisc);
+    bind4(3, streamPath);
+    gl.drawArrays(gl.POINTS, 0, stream.count);
+  }
+
+  resize();
+  render(0);
+
+  function loop(now) {
+    let dt = (now - last) / 1000;
+    last = now;
+    if (dt < 0) dt = 0;
+    if (dt > 0.05) dt = 0.05;
+    render(dt);
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  window.addEventListener('resize', () => { resize(); render(0); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) hiddenAt = performance.now();
+    else {
+      const now = performance.now();
+      if (hiddenAt) last = now;
+      hiddenAt = 0;
+    }
+  });
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  window.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+}
+</script>
+</body>
+</html>
